@@ -16,6 +16,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import com.stryker.terminal.bridge.StrykerLog;
@@ -137,18 +140,63 @@ public final class GuestSsh {
         }
     }
 
+    /**
+     * Writes the share's .ssh/authorized_keys, which stryker-guest-init installs as the guest's
+     * /root/.ssh/authorized_keys at every boot.
+     *
+     * The app's own key always comes first. Any other line already in the file (keys the user
+     * added, comments) is kept, so they survive a restart. Lines left by an earlier keypair of
+     * the app itself (comment "stryker@...") are dropped. The file is not touched when nothing
+     * would change.
+     */
     public static void publishPublicKey() throws IOException, JSchException {
         ensureKeypair();
         File share = shareDir;
         if (share == null) throw new IOException("no share directory configured");
         File dir = new File(share, SHARE_SSH_DIR);
         dir.mkdirs();
-        byte[] pub = readAll(publicKey());
         File dst = new File(dir, SHARE_AUTHORIZED_KEYS);
+
+        String own = new String(readAll(publicKey()), StandardCharsets.UTF_8).trim();
+        String[] ownParts = own.split("\\s+");
+        if (ownParts.length < 2) throw new IOException("the app's public key file is malformed");
+        String ownBody = ownParts[1];
+
+        List<String> lines = new ArrayList<>();
+        lines.add(own);
+        int kept = 0;
+        if (dst.isFile() && dst.length() > 0) {
+            String old = new String(readAll(dst), StandardCharsets.UTF_8);
+            for (String raw : old.split("\\r?\\n")) {
+                String line = raw.trim();
+                if (line.isEmpty()) continue;
+                if (line.contains(ownBody)) continue;
+                if (isStaleOwnKey(line)) continue;
+                if (lines.contains(line)) continue;
+                lines.add(line);
+                if (!line.startsWith("#")) kept++;
+            }
+        }
+
+        StringBuilder sb = new StringBuilder();
+        for (String line : lines) sb.append(line).append('\n');
+        byte[] data = sb.toString().getBytes(StandardCharsets.UTF_8);
+
+        if (kept > 0) {
+            StrykerLog.i(TAG, "authorized_keys: keeping " + kept + " key(s) added by the user");
+        }
+        if (dst.isFile() && Arrays.equals(readAll(dst), data)) return;
+
         try (OutputStream out = new FileOutputStream(dst)) {
-            out.write(pub);
+            out.write(data);
             out.flush();
         }
+    }
+
+    private static boolean isStaleOwnKey(String line) {
+        if (line.startsWith("#")) return false;
+        String[] tokens = line.split("\\s+");
+        return tokens.length >= 3 && tokens[tokens.length - 1].startsWith("stryker@");
     }
 
     public static boolean guestReported() {
